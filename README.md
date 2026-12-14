@@ -28,7 +28,21 @@ Environment variables:
 - `TRUST_PROXY`: number of reverse proxies in front of the server, defaults to `1` (Render). Needed so the 100-requests-per-minute limit is per real client rather than shared by everyone behind Render's proxy. Set `0` when running without a proxy.
 - `PORT`: supplied by Render.
 
-The MCP endpoint is `https://<your-render-host>/mcp` (CORS enabled for browser-based clients). The server also exposes `/tools`, `/health` (this process only - use it as Render's health check) and `/health?deep=1` (also checks that the Nepa REST API answers; use it for uptime monitoring).
+The public MCP endpoint is `https://aiweb.nepa.com/mcp` from release agentic-web-2026-12 (a custom domain on the Render service; the `onrender.com` host keeps working as a fallback). Generally: `https://<host>/mcp` (CORS enabled for browser-based clients). The server also exposes `/tools`, `/health` (this process only - use it as Render's health check) and `/health?deep=1` (also checks that the Nepa REST API answers; use it for uptime monitoring).
+
+## Custom domain: aiweb.nepa.com
+
+1. In Render: the service, Settings, Custom Domains, add `aiweb.nepa.com`. Render shows the DNS target (the service's `*.onrender.com` host).
+2. In nepa.com's DNS (Cloudflare): add `CNAME aiweb -> <service>.onrender.com`, **DNS only** (grey cloud) so Render can issue the TLS certificate. Proxying through Cloudflare can be turned on later with SSL mode Full (strict).
+3. Wait until Render shows the domain as verified and the certificate as issued, then check `https://aiweb.nepa.com/health` returns `"version":"1.3.0"`.
+4. Only then publish the discovery files and plugin releases that point at `aiweb.nepa.com` (see DEPLOYMENT.md).
+
+## Version 1.3.0 (2026-12)
+
+- New read tool `get_changelog` (`/agent/v1/changelog.json`, served by Nepa Agent API plugin 1.5.0): the dated record of what changed in each data release and each Sync.
+- New write tool `request_demo_or_quote`: the same consent rules, validation and HubSpot delivery as `submit_contact_inquiry`, sent with `inquiry.type` `demo` or `quote` (plugin 1.5.0 validates it; `invalid_inquiry_type` is reported as not saved). Turned off together with `submit_contact_inquiry` by `NEPA_CONTACT_ENABLED=false`.
+- `GET /` and a plain browser `GET /mcp` (no `text/event-stream` in `Accept`) answer with a JSON description of the server, its endpoints and rate limit, instead of an error. MCP clients are unaffected.
+- 20 tools: 18 read-only and 2 writes. Public URL moves to `https://aiweb.nepa.com/mcp`.
 
 ## Version 1.1.0 (2026-10)
 

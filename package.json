@@ -1,6 +1,6 @@
 {
   "name": "nepa-mcp",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "type": "module",
   "description": "Model Context Protocol server exposing Nepa's agent-facing REST API as MCP tools",
   "main": "dist/index.js",

@@ -23,7 +23,7 @@ const MCP_SHARED_SECRET = process.env.NEPA_MCP_SHARED_SECRET;
  * wp-config.php) that blocks POST /agent/v1/contact.json for everyone, including direct callers.
  */
 const CONTACT_ENABLED = (process.env.NEPA_CONTACT_ENABLED ?? "true").trim().toLowerCase() !== "false";
-const SERVER_VERSION = "1.2.1";
+const SERVER_VERSION = "1.3.0";
 // Number of reverse proxies in front of this server (Render has one). Needed so the rate
 // limiter keys on the real client IP from X-Forwarded-For instead of the proxy's address,
 // which every user would otherwise share. Set TRUST_PROXY=0 when running without a proxy.
@@ -94,7 +94,7 @@ const NOT_SAVED_CODES = new Set([
   "payload_too_large", "rate_limited", "method_not_allowed", "not_found", "field_too_long",
   "first_name_required", "invalid_email", "invalid_language", "invalid_phone", "missing_required_fields",
   "processing_consent_required", "idempotency_key_reused", "not_recorded", "reservation_unavailable",
-  "contact_disabled",
+  "contact_disabled", "invalid_inquiry_type",
 ]);
 const TEMPORARY_CODES = new Set(["rate_limited", "not_recorded", "reservation_unavailable"]);
 /**
@@ -167,8 +167,13 @@ const TOOLS = [
   { name: "list_press_releases", phase: 1, method: "GET", description: "List Nepa's investor/press releases (English and Swedish), paginated, optionally filtered by language or category." },
   { name: "list_localized_pages", phase: 1, method: "GET", description: "List Nepa's Swedish, Finnish and Danish pages with their English equivalents, optionally filtered by language or section." },
   { name: "get_investor_relations", phase: 1, method: "GET", description: "Get Nepa's investor relations summary — financial reports, governance, shareholder meetings. Not investment advice." },
+  { name: "get_changelog", phase: 1, method: "GET", description: "Get the dated changelog of Nepa's agent data: what was added, changed or removed in each data release, newest first." },
   { name: "submit_contact_inquiry", phase: 2, method: "POST", description: "Submit a B2B inquiry to Nepa on behalf of a person (saved by Nepa and forwarded to Nepa's HubSpot contact form) - requires explicit authorization and consent to processing; marketing opt-in is separate and off by default." },
+  { name: "request_demo_or_quote", phase: 2, method: "POST", description: "Request a demo or a price quote from Nepa on behalf of a person (same consent rules and delivery as submit_contact_inquiry, sent with inquiry type demo or quote)." },
 ];
+
+/** The write tools, which disappear when NEPA_CONTACT_ENABLED=false. */
+const WRITE_TOOLS = new Set(["submit_contact_inquiry", "request_demo_or_quote"]);
 
 function buildServer(): McpServer {
   const server = new McpServer({ name: "nepa-mcp", version: SERVER_VERSION });
@@ -363,6 +368,20 @@ function buildServer(): McpServer {
     }
   );
 
+  readTool(
+    server,
+    "get_changelog",
+    "Get the dated changelog of Nepa's agent data (newest first): each data release and each Sync, with what was added, changed or removed. Use it to check how fresh the data is.",
+    {},
+    async () => {
+      try {
+        return ok(await getJson("/changelog.json"));
+      } catch (e) {
+        return errResult(String(e));
+      }
+    }
+  );
+
   if (CONTACT_ENABLED) {
   server.tool(
     "submit_contact_inquiry",
@@ -395,38 +414,103 @@ function buildServer(): McpServer {
         .describe("Optional; set it on the first call. Reuse the same value when retrying the same submission so Nepa records it only once. If the first call had no key, retry without one."),
     },
     { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    async (args) => {
-      const body = {
-        agent_context: {
-          user_authorized_submission: args.user_authorized_submission,
-          via: "mcp",
-          ...(args.idempotency_key ? { idempotency_key: args.idempotency_key } : {}),
-        },
-        consent: { process: args.consent_to_process, marketing_opt_in: args.marketing_opt_in === true },
-        person: { first_name: args.first_name, last_name: args.last_name, email: args.email, phone: args.phone },
-        company: { name: args.company },
-        inquiry: { message: args.message, service_interest: args.service_interest, language: args.language },
-      };
-      try {
-        const { status, data } = await fetchJsonWithTimeout(`${API_BASE}/contact.json`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...(MCP_SHARED_SECRET ? { "X-Nepa-Agent-Key": MCP_SHARED_SECRET } : {}),
-          },
-          body: JSON.stringify(body),
-        }, CONTACT_TIMEOUT);
-        return contactResult(status, data);
-      } catch (e) {
-        return errResult(
-          `OUTCOME UNKNOWN: no answer from Nepa (${String(e)}). The inquiry may or may not have been saved. ` + UNKNOWN_RETRY
-        );
-      }
-    }
+    async (args) => sendInquiry(args)
+  );
+
+  server.tool(
+    "request_demo_or_quote",
+    [
+      "Request a demo of a Nepa product, or a price quote, on behalf of a person. It is sent like submit_contact_inquiry (saved by Nepa, forwarded to Nepa's HubSpot contact form) and marked as a demo or quote request.",
+      "The same rules apply: you MUST have the person's explicit authorization (user_authorized_submission: true) and their agreement to \"I agree to allow Nepa to store and process my personal data.\" (consent_to_process: true). Marketing opt-in is separate, optional and false unless they ask for updates.",
+      "Required: request_type ('demo' or 'quote'), first_name, email (business address), phone, company, and message (what they want to see or price, e.g. 'Brand Tracking for 3 Nordic markets'). Published list prices are in list_pricing; a quote is for anything beyond them.",
+      "The result states the delivery outcome as for submit_contact_inquiry. If you may need to retry, set idempotency_key on the FIRST call and keep it exactly as on the first call when retrying; never add a key on a retry. " + REPEAT_WINDOW,
+    ].join(" "),
+    {
+      request_type: z.enum(["demo", "quote"]).describe("demo: a walkthrough of a product; quote: a price for a specific scope."),
+      user_authorized_submission: z.literal(true),
+      consent_to_process: z.literal(true).describe("The person agreed: \"I agree to allow Nepa to store and process my personal data.\""),
+      marketing_opt_in: z.boolean().default(false).describe("true only if the person explicitly asked to receive Nepa's marketing updates."),
+      first_name: z.string().min(1).max(100),
+      last_name: z.string().max(100).optional(),
+      email: z.string().email().max(254),
+      phone: z.string().min(7).max(40).describe("Phone number with 7-20 digits; include the country code."),
+      company: z.string().min(1).max(200),
+      message: z.string().min(1).max(5000).describe("What the person wants demonstrated or priced: product, markets, timing."),
+      service_interest: z.string().max(200).optional().describe("The product, e.g. \"Brand Tracking\" or \"Marketing Mix Modeling\"."),
+      language: z.string().max(35).optional(),
+      idempotency_key: z
+        .string()
+        .regex(/^[A-Za-z0-9._:-]{8,100}$/)
+        .optional()
+        .describe("Optional; set it on the first call and reuse it when retrying. If the first call had no key, retry without one."),
+    },
+    { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    async (args) => sendInquiry(args, args.request_type)
   );
   }
 
   return server;
+}
+
+type InquiryArgs = {
+  user_authorized_submission: true;
+  consent_to_process: true;
+  marketing_opt_in?: boolean;
+  first_name: string;
+  last_name?: string;
+  email: string;
+  phone: string;
+  company: string;
+  message: string;
+  service_interest?: string;
+  language?: string;
+  idempotency_key?: string;
+};
+
+/** Sends one inquiry to /contact.json; type is omitted for a general inquiry. */
+async function sendInquiry(args: InquiryArgs, type?: "demo" | "quote") {
+  const body = {
+    agent_context: {
+      user_authorized_submission: args.user_authorized_submission,
+      via: "mcp",
+      ...(args.idempotency_key ? { idempotency_key: args.idempotency_key } : {}),
+    },
+    consent: { process: args.consent_to_process, marketing_opt_in: args.marketing_opt_in === true },
+    person: { first_name: args.first_name, last_name: args.last_name, email: args.email, phone: args.phone },
+    company: { name: args.company },
+    inquiry: { message: args.message, service_interest: args.service_interest, language: args.language, ...(type ? { type } : {}) },
+  };
+  try {
+    const { status, data } = await fetchJsonWithTimeout(`${API_BASE}/contact.json`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(MCP_SHARED_SECRET ? { "X-Nepa-Agent-Key": MCP_SHARED_SECRET } : {}),
+      },
+      body: JSON.stringify(body),
+    }, CONTACT_TIMEOUT);
+    return contactResult(status, data);
+  } catch (e) {
+    return errResult(
+      `OUTCOME UNKNOWN: no answer from Nepa (${String(e)}). The inquiry may or may not have been saved. ` + UNKNOWN_RETRY
+    );
+  }
+}
+
+/** A short description of this server for people and agents that open it in a browser. */
+function serverInfo() {
+  return {
+    name: "nepa-mcp",
+    version: SERVER_VERSION,
+    description: "Nepa's public MCP server: read-only tools over Nepa's public company, product, pricing, case-study, news and investor data, plus consent-gated contact, demo and quote requests. It is not Nepa AI Connect, which connects AI assistants to a client's own Brand Tracking data.",
+    endpoint: "/mcp",
+    transport: "streamable-http (stateless; POST JSON-RPC to /mcp with Accept: application/json, text/event-stream)",
+    tools: "/tools",
+    health: "/health",
+    rate_limit: "100 requests per minute per client IP",
+    contact_submissions: CONTACT_ENABLED ? "enabled" : "paused",
+    docs: { agents_md: "https://nepa.com/agents.md", agent_page: "https://nepa.com/agent/", rest_api: "https://nepa.com/agent/v1/index.json" },
+  };
 }
 
 const app = express();
@@ -451,6 +535,12 @@ const limiter = rateLimit({ windowMs: 60 * 1000, max: 100, standardHeaders: true
 app.use("/mcp", limiter);
 
 app.all("/mcp", async (req, res) => {
+  // A plain GET (a browser or a link checker, not an MCP client asking for an event stream)
+  // gets a description of the server instead of a 405/406 error.
+  if (req.method === "GET" && !String(req.headers.accept ?? "").includes("text/event-stream")) {
+    res.json(serverInfo());
+    return;
+  }
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   const server = buildServer();
   // "close" fires both after a normal response and when the client disconnects early.
@@ -490,8 +580,12 @@ app.get("/health", async (req, res) => {
   }
 });
 
+app.get("/", (_req, res) => {
+  res.json(serverInfo());
+});
+
 app.get("/tools", (_req, res) => {
-  res.json({ tools: CONTACT_ENABLED ? TOOLS : TOOLS.filter((t) => t.name !== "submit_contact_inquiry"), contact_submissions: CONTACT_ENABLED ? "enabled" : "paused" });
+  res.json({ tools: CONTACT_ENABLED ? TOOLS : TOOLS.filter((t) => !WRITE_TOOLS.has(t.name)), contact_submissions: CONTACT_ENABLED ? "enabled" : "paused" });
 });
 
 app.listen(PORT, () => {
